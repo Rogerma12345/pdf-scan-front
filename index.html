@@ -2,7 +2,7 @@
 <html lang="zh-CN">
 <head>
   <meta charset="UTF-8" />
-  <title>PDF 扫描风生成器（纯前端）</title>
+  <title>PDF 扫描风生成器</title>
   <meta name="viewport" content="width=device-width, initial-scale=1" />
   <style>
     body {
@@ -59,25 +59,28 @@
   </style>
 </head>
 <body>
-  <h1>PDF 扫描风生成器（纯前端）</h1>
+  <h1>PDF 扫描风生成器</h1>
   <div class="panel">
     <label for="pdfFile">选择 PDF 文件（仅本地，不上传）：</label>
     <input id="pdfFile" type="file" accept="application/pdf" />
-
     <label for="watermark">水印文字（可选，留空则不加水印）：</label>
     <input id="watermark" type="text" placeholder="例如：Confidential / 公司名称" />
 
     <label for="dpi">渲染缩放（数值越大越清晰，内存也更高，建议 1.5~2.5）：</label>
     <input id="scale" type="number" value="2" step="0.25" min="1" max="3" />
 
+    <label>
+      <input id="keepOutline" type="checkbox" />
+      保留内置目录树
+    </label>
+
     <button id="startBtn">生成扫描风 PDF</button>
     <progress id="progress" value="0" max="1" style="display: none;"></progress>
     <div id="log"></div>
   </div>
-
   <!-- 引入 UMD 版本的 jsPDF -->
   <script src="https://cdn.jsdelivr.net/npm/jspdf@2.5.1/dist/jspdf.umd.min.js"></script>
-  
+
   <!-- 主逻辑脚本 -->
   <script type="module">
     // pdf.js ES Module（渲染原始 PDF）
@@ -86,7 +89,6 @@
     // 设置 worker
     pdfjsLib.GlobalWorkerOptions.workerSrc =
       "https://cdn.jsdelivr.net/npm/pdfjs-dist@4.0.269/build/pdf.worker.min.mjs";
-
     // jsPDF 现在是全局的，从 window.jspdf 中获取
     const { jsPDF } = window.jspdf;
 
@@ -100,7 +102,6 @@
     function log(msg) {
       logEl.textContent = msg;
     }
-
     function addWatermark(ctx, width, height, text) {
       if (!text) return;
 
@@ -117,7 +118,6 @@
       ctx.fillText(text, 0, 0);
       ctx.restore();
     }
-
     function applyScanEffect(baseCanvas, options = {}) {
       const { margin = 30, maxAngleDeg = 2 } = options;
 
@@ -131,7 +131,6 @@
       outCanvas.width = outW;
       outCanvas.height = outH;
       const ctx = outCanvas.getContext("2d");
-
       // 灰白背景
       ctx.fillStyle = "#f6f6f6";
       ctx.fillRect(0, 0, outW, outH);
@@ -149,7 +148,79 @@
 
       return outCanvas;
     }
+    async function restoreOutline(source, target) {
+      const tree = await source.getOutline();
 
+      if (!tree || tree.length === 0) return;
+
+      // 使用带字节顺序标记的十六进制标题，
+      // 避免多语言目录标题的编码问题。
+      target.outline.makeString = function (title) {
+        let hex = "FEFF";
+
+        for (let i = 0; i < title.length; i++) {
+          hex += title.charCodeAt(i)
+            .toString(16)
+            .padStart(4, "0");
+        }
+
+        return "<" + hex + ">";
+      };
+
+      // 将跳转方式统一为适应整个目标页面。
+      const originalRender = target.outline.render;
+
+      target.outline.render = function () {
+        return originalRender.call(this).replace(
+          /^\/Dest \[(\d+) 0 R \/XYZ [^\]\r\n]+\]$/gm,
+          "/Dest [$1 0 R /Fit]"
+        );
+      };
+
+      async function resolvePage(dest) {
+        if (typeof dest === "string") {
+          dest = await source.getDestination(dest);
+        }
+
+        if (!Array.isArray(dest)) return null;
+
+        const ref = dest[0];
+
+        const index = Number.isInteger(ref)
+          ? ref
+          : ref && typeof ref === "object"
+            ? await source.getPageIndex(ref)
+            : -1;
+
+        return index >= 0 && index < source.numPages
+          ? index + 1
+          : null;
+      }
+
+      async function walk(items, parent = null) {
+        for (const item of items) {
+          let pageNumber = null;
+
+          try {
+            pageNumber = await resolvePage(item.dest);
+          } catch (error) {
+            console.warn("无法解析目录目标", item.title);
+          }
+
+          const node = target.outline.add(
+            parent,
+            item.title,
+            pageNumber === null ? {} : { pageNumber }
+          );
+
+          if (item.items?.length) {
+            await walk(item.items, node);
+          }
+        }
+      }
+
+      await walk(tree);
+    }
     startBtn.addEventListener("click", async () => {
       try {
         if (!fileInput.files || fileInput.files.length === 0) {
@@ -167,7 +238,6 @@
         if (!Number.isFinite(scale) || scale <= 0) {
           scale = 2;
         }
-
         const watermarkText = watermarkInput.value.trim();
 
         startBtn.disabled = true;
@@ -176,21 +246,19 @@
         progressEl.value = 0;
 
         const arrayBuffer = await file.arrayBuffer();
-        
+
         log("正在解析 PDF...");
         const loadingTask = pdfjsLib.getDocument({ data: arrayBuffer });
         const pdfDoc = await loadingTask.promise;
         const numPages = pdfDoc.numPages;
-
         progressEl.max = numPages;
-        
+
         let finalPdf = null;
 
         for (let pageNum = 1; pageNum <= numPages; pageNum++) {
           log(`正在处理第 ${pageNum} / ${numPages} 页...`);
           const page = await pdfDoc.getPage(pageNum);
           const viewport = page.getViewport({ scale: scale });
-
           // 渲染到基础画布
           const baseCanvas = document.createElement("canvas");
           const baseCtx = baseCanvas.getContext("2d");
@@ -204,7 +272,6 @@
 
           // 做扫描效果
           const scannedCanvas = applyScanEffect(baseCanvas);
-
           // 加水印
           if (watermarkText) {
             const ctx = scannedCanvas.getContext("2d");
@@ -214,7 +281,6 @@
           const imgData = scannedCanvas.toDataURL("image/jpeg", 0.9);
           const { width, height } = scannedCanvas;
           const orientation = width > height ? "l" : "p";
-
           if (!finalPdf) {
             // 初始化 PDF
             finalPdf = new jsPDF({
@@ -225,13 +291,12 @@
             // 添加新页面
             finalPdf.addPage([width, height], orientation);
           }
-          
+
           // 将当前页的图像添加到 PDF
           finalPdf.addImage(imgData, "JPEG", 0, 0, width, height);
-          
+
           progressEl.value = pageNum;
         }
-
         if (!finalPdf) {
           throw new Error("未能生成任何 PDF 页面。");
         }
@@ -239,9 +304,12 @@
         log("正在合成最终的 PDF...");
         const outName =
           (file.name || "document").replace(/\.pdf$/i, "") + "_scanned.pdf";
+        if (document.getElementById("keepOutline").checked) {
+          log("正在重建内置目录树...");
+          await restoreOutline(pdfDoc, finalPdf);
+        }
         finalPdf.save(outName);
         log("完成，已触发下载：" + outName);
-
       } catch (e) {
         console.error(e);
         log("出错：" + e.message);
