@@ -28,11 +28,28 @@
     }
     input[type="file"],
     input[type="text"],
-    input[type="number"] {
+    input[type="number"],
+    input[type="range"],
+    select {
       width: 100%;
       box-sizing: border-box;
       padding: 6px 8px;
       margin-bottom: 8px;
+    }
+    label.inline-label {
+      display: inline-flex;
+      align-items: center;
+      gap: 8px;
+      margin: 8px 0 12px;
+      width: auto;
+    }
+    label.inline-label input {
+      width: auto;
+      margin: 0;
+    }
+    .hint {
+      color: #666;
+      font-size: 0.88rem;
     }
     button {
       padding: 8px 16px;
@@ -56,54 +73,215 @@
       width: 100%;
       margin-top: 8px;
     }
+    hr {
+      border: none;
+      border-top: 1px solid #eee;
+      margin: 16px 0;
+    }
   </style>
 </head>
 <body>
   <h1>PDF 扫描风生成器</h1>
-  <div class="panel">
-    <label for="pdfFile">选择 PDF 文件（仅本地，不上传）：</label>
-    <input id="pdfFile" type="file" accept="application/pdf" />
-    <label for="watermark">水印文字（可选，留空则不加水印）：</label>
-    <input id="watermark" type="text" placeholder="例如：Confidential / 公司名称" />
 
-    <label for="dpi">渲染缩放（数值越大越清晰，内存也更高，建议 1.5~2.5）：</label>
+  <div class="panel">
+    <label for="pdfFile">选择 PDF 文件（仅在本地浏览器处理，不上传）：</label>
+    <input id="pdfFile" type="file" accept="application/pdf,.pdf" />
+
+    <label for="scale">渲染缩放（数值越大越清晰，内存占用也越高，建议 1.5～2.5）：</label>
     <input id="scale" type="number" value="2" step="0.25" min="1" max="3" />
 
-    <label>
-      <input id="keepOutline" type="checkbox" />
-      保留内置目录树
+    <label for="tint">页面泛黄效果：<span id="tintValue">0%</span></label>
+    <input id="tint" type="range" min="0" max="100" value="0" />
+
+    <label class="inline-label" for="rotation">
+      <input id="rotation" type="checkbox" checked />
+      开启随机旋转
     </label>
 
-    <button id="startBtn">生成扫描风 PDF</button>
-    <progress id="progress" value="0" max="1" style="display: none;"></progress>
-    <div id="log"></div>
-  </div>
-  <!-- 引入 UMD 版本的 jsPDF -->
-  <script src="https://cdn.jsdelivr.net/npm/jspdf@2.5.1/dist/jspdf.umd.min.js"></script>
+    <hr />
 
-  <!-- 主逻辑脚本 -->
+    <label for="watermarkLines">水印行数（0～3）：</label>
+    <input id="watermarkLines" type="number" value="0" min="0" max="3" />
+    <div id="watermarkInputs"></div>
+    <div class="hint">选择 0 行表示不添加水印；最多可添加 3 行水印。</div>
+
+    <hr />
+
+    <label class="inline-label" for="keepOutline">
+      <input id="keepOutline" type="checkbox" />
+      保留原 PDF 内置目录树及书签
+    </label>
+    <div class="hint">勾选后会尝试读取原 PDF 目录，并在生成的新 PDF 中重建目录跳转。</div>
+
+    <hr />
+
+    <label for="cdnSelector">CDN 源（加载缓慢或失败时可切换）：</label>
+    <select id="cdnSelector">
+      <option value="jsdelivr">jsDelivr（默认）</option>
+      <option value="unpkg">Unpkg（备用）</option>
+    </select>
+
+    <button id="startBtn" disabled>生成扫描风 PDF</button>
+    <progress id="progress" value="0" max="1" style="display: none;"></progress>
+    <div id="log">正在加载 PDF 处理组件...</div>
+  </div>
+
   <script type="module">
-    // pdf.js ES Module（渲染原始 PDF）
-    // 版本可按需调整
-    import * as pdfjsLib from "https://cdn.jsdelivr.net/npm/pdfjs-dist@4.0.269/build/pdf.min.mjs";
-    // 设置 worker
-    pdfjsLib.GlobalWorkerOptions.workerSrc =
-      "https://cdn.jsdelivr.net/npm/pdfjs-dist@4.0.269/build/pdf.worker.min.mjs";
-    // jsPDF 现在是全局的，从 window.jspdf 中获取
-    const { jsPDF } = window.jspdf;
+    const cdnConfigs = {
+      jsdelivr: {
+        label: "jsDelivr",
+        jspdf: "https://cdn.jsdelivr.net/npm/jspdf@2.5.1/dist/jspdf.umd.min.js",
+        pdfjs: "https://cdn.jsdelivr.net/npm/pdfjs-dist@4.0.269/build/pdf.min.mjs",
+        pdfjsWorker: "https://cdn.jsdelivr.net/npm/pdfjs-dist@4.0.269/build/pdf.worker.min.mjs"
+      },
+      unpkg: {
+        label: "Unpkg",
+        jspdf: "https://unpkg.com/jspdf@2.5.1/dist/jspdf.umd.min.js",
+        pdfjs: "https://unpkg.com/pdfjs-dist@4.0.269/build/pdf.min.mjs",
+        pdfjsWorker: "https://unpkg.com/pdfjs-dist@4.0.269/build/pdf.worker.min.mjs"
+      }
+    };
 
     const fileInput = document.getElementById("pdfFile");
-    const watermarkInput = document.getElementById("watermark");
     const scaleInput = document.getElementById("scale");
+    const tintInput = document.getElementById("tint");
+    const tintValue = document.getElementById("tintValue");
+    const rotationInput = document.getElementById("rotation");
+    const watermarkLinesInput = document.getElementById("watermarkLines");
+    const watermarkInputsContainer = document.getElementById("watermarkInputs");
+    const keepOutlineInput = document.getElementById("keepOutline");
+    const cdnSelector = document.getElementById("cdnSelector");
     const startBtn = document.getElementById("startBtn");
     const progressEl = document.getElementById("progress");
     const logEl = document.getElementById("log");
 
-    function log(msg) {
-      logEl.textContent = msg;
+    let pdfjsLib = null;
+    let librariesLoaded = false;
+
+    function log(message) {
+      logEl.textContent = message;
     }
-    function addWatermark(ctx, width, height, text) {
-      if (!text) return;
+
+    function readSavedCdn() {
+      try {
+        const saved = localStorage.getItem("pdfScanCdn");
+        return Object.prototype.hasOwnProperty.call(cdnConfigs, saved) ? saved : "jsdelivr";
+      } catch (error) {
+        return "jsdelivr";
+      }
+    }
+
+    function saveCdn(value) {
+      try {
+        localStorage.setItem("pdfScanCdn", value);
+      } catch (error) {
+        // 浏览器禁用本地存储时，仍可在当前页面使用所选 CDN。
+      }
+    }
+
+    function loadScript(src) {
+      return new Promise((resolve, reject) => {
+        const script = document.createElement("script");
+        script.src = src;
+        script.async = true;
+        script.onload = () => resolve();
+        script.onerror = () => {
+          script.remove();
+          reject(new Error("无法加载脚本：" + src));
+        };
+        document.head.appendChild(script);
+      });
+    }
+
+    async function loadLibraries() {
+      const preferredCdn = readSavedCdn();
+      const fallbackCdn = preferredCdn === "jsdelivr" ? "unpkg" : "jsdelivr";
+      const loadOrder = [preferredCdn, fallbackCdn];
+      const errors = [];
+
+      cdnSelector.value = preferredCdn;
+
+      for (const cdnName of loadOrder) {
+        const config = cdnConfigs[cdnName];
+
+        try {
+          if (!window.jspdf) {
+            await loadScript(config.jspdf);
+          }
+
+          if (!window.jspdf || typeof window.jspdf.jsPDF !== "function") {
+            throw new Error("jsPDF 未能正确初始化。");
+          }
+
+          pdfjsLib = await import(config.pdfjs);
+          pdfjsLib.GlobalWorkerOptions.workerSrc = config.pdfjsWorker;
+
+          librariesLoaded = true;
+          cdnSelector.value = cdnName;
+
+          if (cdnName !== preferredCdn) {
+            saveCdn(cdnName);
+            log("首选 CDN 加载失败，已自动切换到 " + config.label + "，组件加载成功。");
+          } else {
+            log("PDF 处理组件加载成功。");
+          }
+          startBtn.disabled = false;
+          return;
+        } catch (error) {
+          errors.push(config.label + "：" + (error && error.message ? error.message : String(error)));
+          pdfjsLib = null;
+        }
+      }
+
+      librariesLoaded = false;
+      startBtn.disabled = true;
+      log(
+        "PDF 处理组件加载失败。\n" +
+        errors.join("\n") +
+        "\n请检查网络，或切换 CDN 源后重新加载页面。"
+      );
+    }
+
+    cdnSelector.addEventListener("change", () => {
+      saveCdn(cdnSelector.value);
+      alert("CDN 源已切换，页面将重新加载。");
+      location.reload();
+    });
+
+    tintInput.addEventListener("input", () => {
+      tintValue.textContent = tintInput.value + "%";
+    });
+
+    function updateWatermarkInputs() {
+      const oldValues = Array.from(
+        watermarkInputsContainer.querySelectorAll(".watermark-text")
+      ).map(input => input.value);
+
+      let lineCount = Number.parseInt(watermarkLinesInput.value, 10);
+      if (!Number.isFinite(lineCount)) lineCount = 0;
+      lineCount = Math.max(0, Math.min(3, lineCount));
+      watermarkLinesInput.value = String(lineCount);
+
+      watermarkInputsContainer.replaceChildren();
+
+      for (let index = 0; index < lineCount; index++) {
+        const input = document.createElement("input");
+        input.type = "text";
+        input.className = "watermark-text";
+        input.maxLength = 200;
+        input.placeholder = "水印文字第 " + (index + 1) + " 行";
+        input.value = oldValues[index] || "";
+        input.setAttribute("aria-label", "水印文字第 " + (index + 1) + " 行");
+        watermarkInputsContainer.appendChild(input);
+      }
+    }
+
+    watermarkLinesInput.addEventListener("input", updateWatermarkInputs);
+    updateWatermarkInputs();
+
+    function addWatermark(ctx, width, height, lines) {
+      if (!lines || lines.length === 0) return;
+      if (!ctx) throw new Error("无法创建水印画布。");
 
       ctx.save();
       ctx.globalAlpha = 0.15;
@@ -112,31 +290,49 @@
       ctx.textAlign = "center";
       ctx.textBaseline = "middle";
 
-      const fontSize = Math.min(width, height) / 8;
+      const fontSize = Math.min(width, height) / 12;
       ctx.font = fontSize + "px sans-serif";
       ctx.fillStyle = "#000";
-      ctx.fillText(text, 0, 0);
+
+      const lineHeight = fontSize * 1.2;
+      const totalHeight = lines.length * lineHeight;
+      const startY = -totalHeight / 2 + lineHeight / 2;
+
+      lines.forEach((line, index) => {
+        ctx.fillText(line, 0, startY + index * lineHeight);
+      });
+
       ctx.restore();
     }
+
     function applyScanEffect(baseCanvas, options = {}) {
-      const { margin = 30, maxAngleDeg = 2 } = options;
+      const {
+        margin = 30,
+        maxAngleDeg = 2,
+        tintValue: tint = 0,
+        enableRotation = true
+      } = options;
 
       const srcW = baseCanvas.width;
       const srcH = baseCanvas.height;
-
       const outW = srcW + margin * 2;
       const outH = srcH + margin * 2;
 
       const outCanvas = document.createElement("canvas");
       outCanvas.width = outW;
       outCanvas.height = outH;
+
       const ctx = outCanvas.getContext("2d");
-      // 灰白背景
+      if (!ctx) {
+        throw new Error("无法创建画布，请检查浏览器是否支持 Canvas。");
+      }
+
       ctx.fillStyle = "#f6f6f6";
       ctx.fillRect(0, 0, outW, outH);
 
-      // 轻微旋转
-      const angleRad = ((Math.random() - 0.5) * maxAngleDeg * Math.PI) / 180;
+      const angleRad = enableRotation
+        ? ((Math.random() - 0.5) * maxAngleDeg * Math.PI) / 180
+        : 0;
 
       ctx.save();
       ctx.translate(outW / 2, outH / 2);
@@ -144,32 +340,43 @@
       ctx.drawImage(baseCanvas, -srcW / 2, -srcH / 2);
       ctx.restore();
 
-      // 可以按需再加噪点、模糊，这里保持简单
+      if (tint > 0) {
+        const alpha = tint / 250;
+        ctx.fillStyle = "rgba(255, 255, 200, " + alpha + ")";
+        ctx.fillRect(0, 0, outW, outH);
+      }
 
       return outCanvas;
     }
+
     async function restoreOutline(source, target) {
       const tree = await source.getOutline();
 
-      if (!tree || tree.length === 0) return;
+      if (!tree || tree.length === 0) {
+        return 0;
+      }
 
-      // 使用带字节顺序标记的十六进制标题，
-      // 避免多语言目录标题的编码问题。
+      if (
+        !target.outline ||
+        typeof target.outline.add !== "function" ||
+        typeof target.outline.render !== "function"
+      ) {
+        throw new Error("当前 jsPDF 组件不支持目录写入，无法保留原 PDF 目录。");
+      }
+
+      // 使用 UTF-16BE 十六进制字符串，避免中文及其他多语言目录标题乱码。
       target.outline.makeString = function (title) {
         let hex = "FEFF";
 
-        for (let i = 0; i < title.length; i++) {
-          hex += title.charCodeAt(i)
-            .toString(16)
-            .padStart(4, "0");
+        for (let index = 0; index < title.length; index++) {
+          hex += title.charCodeAt(index).toString(16).padStart(4, "0");
         }
 
         return "<" + hex + ">";
       };
 
-      // 将跳转方式统一为适应整个目标页面。
+      // 将目录跳转方式设为适应整个目标页面。
       const originalRender = target.outline.render;
-
       target.outline.render = function () {
         return originalRender.call(this).replace(
           /^\/Dest \[(\d+) 0 R \/XYZ [^\]\r\n]+\]$/gm,
@@ -177,25 +384,32 @@
         );
       };
 
-      async function resolvePage(dest) {
+      async function resolvePage(destination) {
+        let dest = destination;
+
         if (typeof dest === "string") {
           dest = await source.getDestination(dest);
         }
 
-        if (!Array.isArray(dest)) return null;
+        if (!Array.isArray(dest) || dest.length === 0) {
+          return null;
+        }
 
-        const ref = dest[0];
+        const pageRef = dest[0];
+        let pageIndex = -1;
 
-        const index = Number.isInteger(ref)
-          ? ref
-          : ref && typeof ref === "object"
-            ? await source.getPageIndex(ref)
-            : -1;
+        if (Number.isInteger(pageRef)) {
+          pageIndex = pageRef;
+        } else if (pageRef && typeof pageRef === "object") {
+          pageIndex = await source.getPageIndex(pageRef);
+        }
 
-        return index >= 0 && index < source.numPages
-          ? index + 1
+        return pageIndex >= 0 && pageIndex < source.numPages
+          ? pageIndex + 1
           : null;
       }
+
+      let restoredCount = 0;
 
       async function walk(items, parent = null) {
         for (const item of items) {
@@ -204,24 +418,35 @@
           try {
             pageNumber = await resolvePage(item.dest);
           } catch (error) {
-            console.warn("无法解析目录目标", item.title);
+            console.warn("无法解析目录目标：", item.title, error);
           }
 
           const node = target.outline.add(
             parent,
-            item.title,
+            item.title || "未命名目录",
             pageNumber === null ? {} : { pageNumber }
           );
 
-          if (item.items?.length) {
+          restoredCount++;
+
+          if (item.items && item.items.length > 0) {
             await walk(item.items, node);
           }
         }
       }
 
       await walk(tree);
+      return restoredCount;
     }
+
     startBtn.addEventListener("click", async () => {
+      if (!librariesLoaded || !pdfjsLib || !window.jspdf) {
+        alert("PDF 处理组件尚未加载成功，请检查网络或切换 CDN 源。");
+        return;
+      }
+
+      let pdfDoc = null;
+
       try {
         if (!fileInput.files || fileInput.files.length === 0) {
           alert("请先选择一个 PDF 文件。");
@@ -229,19 +454,50 @@
         }
 
         const file = fileInput.files[0];
-        if (file.type !== "application/pdf") {
+        if (
+          file.type !== "application/pdf" &&
+          !file.name.toLowerCase().endsWith(".pdf")
+        ) {
           alert("只支持 PDF 文件。");
           return;
         }
 
-        let scale = parseFloat(scaleInput.value);
-        if (!Number.isFinite(scale) || scale <= 0) {
-          scale = 2;
+        let scale = Number.parseFloat(scaleInput.value);
+        if (!Number.isFinite(scale)) scale = 2;
+        scale = Math.max(1, Math.min(3, scale));
+        scaleInput.value = String(scale);
+
+        const lineCount = Math.max(
+          0,
+          Math.min(3, Number.parseInt(watermarkLinesInput.value, 10) || 0)
+        );
+        const watermarkTexts = [];
+
+        if (lineCount > 0) {
+          const inputs = watermarkInputsContainer.querySelectorAll(".watermark-text");
+
+          for (const input of inputs) {
+            const text = input.value.trim();
+            if (!text) {
+              alert("所有水印文本框都不能为空。");
+              input.focus();
+              return;
+            }
+            watermarkTexts.push(text);
+          }
+
+          if (watermarkTexts.length !== lineCount) {
+            throw new Error("水印输入框数量不正确，请重新设置水印行数。");
+          }
         }
-        const watermarkText = watermarkInput.value.trim();
+
+        const tint = Number.parseInt(tintInput.value, 10) || 0;
+        const enableRotation = rotationInput.checked;
+        const keepOutline = keepOutlineInput.checked;
+        const { jsPDF } = window.jspdf;
 
         startBtn.disabled = true;
-        log("读取 PDF 文件...");
+        log("正在读取 PDF 文件...");
         progressEl.style.display = "block";
         progressEl.value = 0;
 
@@ -249,76 +505,113 @@
 
         log("正在解析 PDF...");
         const loadingTask = pdfjsLib.getDocument({ data: arrayBuffer });
-        const pdfDoc = await loadingTask.promise;
+        pdfDoc = await loadingTask.promise;
+
         const numPages = pdfDoc.numPages;
         progressEl.max = numPages;
 
         let finalPdf = null;
 
         for (let pageNum = 1; pageNum <= numPages; pageNum++) {
-          log(`正在处理第 ${pageNum} / ${numPages} 页...`);
+          log("正在处理第 " + pageNum + " / " + numPages + " 页...");
+
           const page = await pdfDoc.getPage(pageNum);
-          const viewport = page.getViewport({ scale: scale });
-          // 渲染到基础画布
+          const viewport = page.getViewport({ scale });
+
           const baseCanvas = document.createElement("canvas");
+          baseCanvas.width = Math.ceil(viewport.width);
+          baseCanvas.height = Math.ceil(viewport.height);
+
           const baseCtx = baseCanvas.getContext("2d");
-          baseCanvas.width = viewport.width;
-          baseCanvas.height = viewport.height;
+          if (!baseCtx) {
+            throw new Error("无法创建页面画布。");
+          }
 
           await page.render({
             canvasContext: baseCtx,
-            viewport: viewport,
+            viewport
           }).promise;
 
-          // 做扫描效果
-          const scannedCanvas = applyScanEffect(baseCanvas);
-          // 加水印
-          if (watermarkText) {
-            const ctx = scannedCanvas.getContext("2d");
-            addWatermark(ctx, scannedCanvas.width, scannedCanvas.height, watermarkText);
+          const scannedCanvas = applyScanEffect(baseCanvas, {
+            tintValue: tint,
+            enableRotation
+          });
+
+          if (watermarkTexts.length > 0) {
+            addWatermark(
+              scannedCanvas.getContext("2d"),
+              scannedCanvas.width,
+              scannedCanvas.height,
+              watermarkTexts
+            );
           }
 
-          const imgData = scannedCanvas.toDataURL("image/jpeg", 0.9);
-          const { width, height } = scannedCanvas;
+          const imageData = scannedCanvas.toDataURL("image/jpeg", 0.9);
+          const width = scannedCanvas.width;
+          const height = scannedCanvas.height;
           const orientation = width > height ? "l" : "p";
+
           if (!finalPdf) {
-            // 初始化 PDF
             finalPdf = new jsPDF({
               unit: "pt",
-              format: [width, height],
+              format: [width, height]
             });
           } else {
-            // 添加新页面
             finalPdf.addPage([width, height], orientation);
           }
 
-          // 将当前页的图像添加到 PDF
-          finalPdf.addImage(imgData, "JPEG", 0, 0, width, height);
-
+          finalPdf.addImage(imageData, "JPEG", 0, 0, width, height);
           progressEl.value = pageNum;
+
+          // 及时释放画布内存，降低多页 PDF 处理时的内存占用。
+          baseCanvas.width = 0;
+          baseCanvas.height = 0;
+          scannedCanvas.width = 0;
+          scannedCanvas.height = 0;
         }
+
         if (!finalPdf) {
           throw new Error("未能生成任何 PDF 页面。");
         }
 
-        log("正在合成最终的 PDF...");
-        const outName =
-          (file.name || "document").replace(/\.pdf$/i, "") + "_scanned.pdf";
-        if (document.getElementById("keepOutline").checked) {
-          log("正在重建内置目录树...");
-          await restoreOutline(pdfDoc, finalPdf);
+        if (keepOutline) {
+          log("正在读取并重建原 PDF 内置目录树...");
+          const restoredCount = await restoreOutline(pdfDoc, finalPdf);
+
+          if (restoredCount === 0) {
+            log("原 PDF 未检测到可保留的内置目录，正在保存生成文件...");
+          } else {
+            log("已重建 " + restoredCount + " 个目录项，正在保存生成文件...");
+          }
+        } else {
+          log("正在合成最终 PDF...");
         }
-        finalPdf.save(outName);
-        log("完成，已触发下载：" + outName);
-      } catch (e) {
-        console.error(e);
-        log("出错：" + e.message);
-        alert("出错：" + e.message);
+
+        const outputName =
+          (file.name || "document").replace(/\.pdf$/i, "") + "_scanned.pdf";
+
+        finalPdf.save(outputName);
+        log("处理完成，已触发下载：" + outputName);
+      } catch (error) {
+        console.error(error);
+        const message = error && error.message ? error.message : String(error);
+        log("处理失败：" + message);
+        alert("处理失败：" + message);
       } finally {
-        startBtn.disabled = false;
+        if (pdfDoc) {
+          try {
+            await pdfDoc.destroy();
+          } catch (error) {
+            console.warn("释放 PDF 资源时出现问题：", error);
+          }
+        }
+
+        startBtn.disabled = !librariesLoaded;
         progressEl.style.display = "none";
       }
     });
+
+    await loadLibraries();
   </script>
 </body>
 </html>
