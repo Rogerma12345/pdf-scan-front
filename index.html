@@ -98,6 +98,12 @@
       开启随机旋转
     </label>
 
+    <label class="inline-label" for="keepTextLayer">
+      <input id="keepTextLayer" type="checkbox" />
+      保留原 PDF 文字层（可搜索、可复制）
+    </label>
+    <div class="hint">勾选后会在扫描图像下保留原 PDF 已有文字（可搜索、可复制，不会对纯图片页进行 OCR）；为确保文字位置准确，将自动关闭随机旋转和额外白边。</div>
+
     <hr />
 
     <label for="watermarkLines">水印行数（0～3）：</label>
@@ -131,12 +137,14 @@
       jsdelivr: {
         label: "jsDelivr",
         jspdf: "https://cdn.jsdelivr.net/npm/jspdf@2.5.1/dist/jspdf.umd.min.js",
+        pdfLib: "https://cdn.jsdelivr.net/npm/pdf-lib@1.17.1/dist/pdf-lib.min.js",
         pdfjs: "https://cdn.jsdelivr.net/npm/pdfjs-dist@4.0.269/build/pdf.min.mjs",
         pdfjsWorker: "https://cdn.jsdelivr.net/npm/pdfjs-dist@4.0.269/build/pdf.worker.min.mjs"
       },
       unpkg: {
         label: "Unpkg",
         jspdf: "https://unpkg.com/jspdf@2.5.1/dist/jspdf.umd.min.js",
+        pdfLib: "https://unpkg.com/pdf-lib@1.17.1/dist/pdf-lib.min.js",
         pdfjs: "https://unpkg.com/pdfjs-dist@4.0.269/build/pdf.min.mjs",
         pdfjsWorker: "https://unpkg.com/pdfjs-dist@4.0.269/build/pdf.worker.min.mjs"
       }
@@ -147,6 +155,7 @@
     const tintInput = document.getElementById("tint");
     const tintValue = document.getElementById("tintValue");
     const rotationInput = document.getElementById("rotation");
+    const keepTextLayerInput = document.getElementById("keepTextLayer");
     const watermarkLinesInput = document.getElementById("watermarkLines");
     const watermarkInputsContainer = document.getElementById("watermarkInputs");
     const keepOutlineInput = document.getElementById("keepOutline");
@@ -213,6 +222,14 @@
             throw new Error("jsPDF 未能正确初始化。");
           }
 
+          if (!window.PDFLib) {
+            await loadScript(config.pdfLib);
+          }
+
+          if (!window.PDFLib || typeof window.PDFLib.PDFDocument !== "function") {
+            throw new Error("pdf-lib 未能正确初始化。");
+          }
+
           pdfjsLib = await import(config.pdfjs);
           pdfjsLib.GlobalWorkerOptions.workerSrc = config.pdfjsWorker;
 
@@ -250,6 +267,18 @@
 
     tintInput.addEventListener("input", () => {
       tintValue.textContent = tintInput.value + "%";
+    });
+
+    let rotationBeforeKeepTextLayer = rotationInput.checked;
+    keepTextLayerInput.addEventListener("change", () => {
+      if (keepTextLayerInput.checked) {
+        rotationBeforeKeepTextLayer = rotationInput.checked;
+        rotationInput.checked = false;
+        rotationInput.disabled = true;
+      } else {
+        rotationInput.disabled = false;
+        rotationInput.checked = rotationBeforeKeepTextLayer;
+      }
     });
 
     function updateWatermarkInputs() {
@@ -347,6 +376,32 @@
       }
 
       return outCanvas;
+    }
+
+    function dataUriToUint8Array(dataUri) {
+      const base64 = dataUri.split(",")[1];
+      const binary = atob(base64);
+      const bytes = new Uint8Array(binary.length);
+
+      for (let index = 0; index < binary.length; index++) {
+        bytes[index] = binary.charCodeAt(index);
+      }
+
+      return bytes;
+    }
+
+    function downloadPdf(bytes, filename) {
+      const blob = new Blob([bytes], { type: "application/pdf" });
+      const url = URL.createObjectURL(blob);
+      const link = document.createElement("a");
+
+      link.href = url;
+      link.download = filename;
+      document.body.appendChild(link);
+      link.click();
+      link.remove();
+
+      setTimeout(() => URL.revokeObjectURL(url), 1000);
     }
 
     async function restoreOutline(source, target) {
@@ -494,6 +549,7 @@
         const tint = Number.parseInt(tintInput.value, 10) || 0;
         const enableRotation = rotationInput.checked;
         const keepOutline = keepOutlineInput.checked;
+        const keepTextLayer = keepTextLayerInput.checked;
         const { jsPDF } = window.jspdf;
 
         startBtn.disabled = true;
@@ -504,19 +560,35 @@
         const arrayBuffer = await file.arrayBuffer();
 
         log("正在解析 PDF...");
-        const loadingTask = pdfjsLib.getDocument({ data: arrayBuffer });
+        const loadingTask = pdfjsLib.getDocument({ data: new Uint8Array(arrayBuffer.slice(0)) });
         pdfDoc = await loadingTask.promise;
 
         const numPages = pdfDoc.numPages;
         progressEl.max = numPages;
 
         let finalPdf = null;
+        let textLayerPdf = null;
+        let textLayerPages = null;
+
+        if (keepTextLayer) {
+          log("正在准备保留原 PDF 文字层...");
+          textLayerPdf = await window.PDFLib.PDFDocument.load(
+            new Uint8Array(arrayBuffer.slice(0))
+          );
+          textLayerPages = textLayerPdf.getPages();
+
+          if (textLayerPages.length !== numPages) {
+            throw new Error("原 PDF 页面数量不一致，无法保留文字层。");
+          }
+        }
 
         for (let pageNum = 1; pageNum <= numPages; pageNum++) {
           log("正在处理第 " + pageNum + " / " + numPages + " 页...");
 
           const page = await pdfDoc.getPage(pageNum);
-          const viewport = page.getViewport({ scale });
+          const viewport = keepTextLayer
+            ? page.getViewport({ scale, rotation: 0 })
+            : page.getViewport({ scale });
 
           const baseCanvas = document.createElement("canvas");
           baseCanvas.width = Math.ceil(viewport.width);
@@ -533,8 +605,9 @@
           }).promise;
 
           const scannedCanvas = applyScanEffect(baseCanvas, {
+            margin: keepTextLayer ? 0 : 30,
             tintValue: tint,
-            enableRotation
+            enableRotation: keepTextLayer ? false : enableRotation
           });
 
           if (watermarkTexts.length > 0) {
@@ -549,18 +622,37 @@
           const imageData = scannedCanvas.toDataURL("image/jpeg", 0.9);
           const width = scannedCanvas.width;
           const height = scannedCanvas.height;
-          const orientation = width > height ? "l" : "p";
 
-          if (!finalPdf) {
-            finalPdf = new jsPDF({
-              unit: "pt",
-              format: [width, height]
+          if (keepTextLayer) {
+            const targetPage = textLayerPages[pageNum - 1];
+            const cropBox = targetPage.getCropBox();
+            const jpgImage = await textLayerPdf.embedJpg(
+              dataUriToUint8Array(imageData)
+            );
+
+            // 将扫描图像覆盖在原页面上方，原始文字内容保留在下层。
+            // 使用 CropBox 坐标可兼容页面裁切区域及非零页面原点。
+            targetPage.drawImage(jpgImage, {
+              x: cropBox.x,
+              y: cropBox.y,
+              width: cropBox.width,
+              height: cropBox.height
             });
           } else {
-            finalPdf.addPage([width, height], orientation);
+            const orientation = width > height ? "l" : "p";
+
+            if (!finalPdf) {
+              finalPdf = new jsPDF({
+                unit: "pt",
+                format: [width, height]
+              });
+            } else {
+              finalPdf.addPage([width, height], orientation);
+            }
+
+            finalPdf.addImage(imageData, "JPEG", 0, 0, width, height);
           }
 
-          finalPdf.addImage(imageData, "JPEG", 0, 0, width, height);
           progressEl.value = pageNum;
 
           // 及时释放画布内存，降低多页 PDF 处理时的内存占用。
@@ -570,27 +662,38 @@
           scannedCanvas.height = 0;
         }
 
-        if (!finalPdf) {
-          throw new Error("未能生成任何 PDF 页面。");
-        }
-
-        if (keepOutline) {
-          log("正在读取并重建原 PDF 内置目录树...");
-          const restoredCount = await restoreOutline(pdfDoc, finalPdf);
-
-          if (restoredCount === 0) {
-            log("原 PDF 未检测到可保留的内置目录，正在保存生成文件...");
-          } else {
-            log("已重建 " + restoredCount + " 个目录项，正在保存生成文件...");
-          }
-        } else {
-          log("正在合成最终 PDF...");
-        }
-
         const outputName =
           (file.name || "document").replace(/\.pdf$/i, "") + "_scanned.pdf";
 
-        finalPdf.save(outputName);
+        if (keepTextLayer) {
+          if (!textLayerPdf) {
+            throw new Error("未能创建保留文字层的 PDF。");
+          }
+
+          log("正在保存保留原文字层的 PDF...");
+          const outputBytes = await textLayerPdf.save();
+          downloadPdf(outputBytes, outputName);
+        } else {
+          if (!finalPdf) {
+            throw new Error("未能生成任何 PDF 页面。");
+          }
+
+          if (keepOutline) {
+            log("正在读取并重建原 PDF 内置目录树...");
+            const restoredCount = await restoreOutline(pdfDoc, finalPdf);
+
+            if (restoredCount === 0) {
+              log("原 PDF 未检测到可保留的内置目录，正在保存生成文件...");
+            } else {
+              log("已重建 " + restoredCount + " 个目录项，正在保存生成文件...");
+            }
+          } else {
+            log("正在合成最终 PDF...");
+          }
+
+          finalPdf.save(outputName);
+        }
+
         log("处理完成，已触发下载：" + outputName);
       } catch (error) {
         console.error(error);
